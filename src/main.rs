@@ -48,13 +48,17 @@ use std::ffi::CString;
 use std::io::prelude::*;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::{FromRawFd, OwnedFd};
+use std::os::unix::io::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use crossbeam_channel as channel;
+use nix::errno::Errno;
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signalfd::SignalFd;
 use nix::unistd::{initgroups, setgid, setuid, Uid, User};
 use sd_notify::NotifyState;
 #[allow(unused_imports)]
@@ -74,6 +78,12 @@ const DEFAULT_SOCKET_PATH: &str = "/var/run/nscd/socket";
 
 fn main() -> Result<()> {
     ffi::disable_internal_nscd();
+
+    let mut signals = SigSet::empty();
+    signals.add(Signal::SIGINT);
+    signals.add(Signal::SIGTERM);
+    signals.thread_block()?;
+    let stop = OwnedFd::from(SignalFd::new(&signals)?);
 
     let decorator = slog_term::TermDecorator::new().build();
     let drain = slog_term::FullFormat::new(decorator).build().fuse();
@@ -107,7 +117,7 @@ fn main() -> Result<()> {
     };
     let listener = listener(fd, path)?;
     drop_privileges(&logger, env::var("NSNCD_USER").ok().as_deref())?;
-    spawn_acceptor(&mut wg, &logger, listener, tx, config.handoff_timeout);
+    spawn_acceptor(&mut wg, &logger, listener, stop, tx, config.handoff_timeout);
 
     let _ = sd_notify::notify(&[NotifyState::Ready]);
 
@@ -161,18 +171,31 @@ fn spawn_acceptor(
     wg: &mut WorkGroup,
     log: &slog::Logger,
     listener: UnixListener,
+    stop: OwnedFd,
     tx: channel::Sender<UnixStream>,
     handoff_timeout: Duration,
 ) {
     let log = log.new(o!("thread" => "accept"));
 
     wg.add(move |ctx| {
-        for stream in listener.incoming() {
-            if ctx.is_shutdown() {
+        loop {
+            let mut fds = [
+                PollFd::new(listener.as_fd(), PollFlags::POLLIN),
+                PollFd::new(stop.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) => {}
+                Err(Errno::EINTR) => continue,
+                Err(err) => {
+                    error!(log, "error polling for connections"; "err" => %err);
+                    break;
+                }
+            }
+            if fds[1].any() == Some(true) || ctx.is_shutdown() {
                 break;
             }
 
-            match stream {
+            match listener.accept() {
                 // if something goes wrong and it's multiple seconds until we
                 // get a response, kill the process.
                 //
@@ -180,7 +203,7 @@ fn spawn_acceptor(
                 // libc before this timeout is hit - clients will already be
                 // giving up and going elsewhere so crashing the process should
                 // not make a bad situation worse.
-                Ok(stream) => match tx.send_timeout(stream, handoff_timeout) {
+                Ok((stream, _)) => match tx.send_timeout(stream, handoff_timeout) {
                     Err(channel::SendTimeoutError::Timeout(_)) => {
                         error!(log, "timed out waiting for an available worker");
                         break;
@@ -284,6 +307,24 @@ mod test {
         let listener = listener(Some(fd), Path::new("/nonexistent/socket")).unwrap();
         UnixStream::connect(&path).unwrap();
         listener.accept().unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_acceptor_stops() {
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        let path = std::env::temp_dir().join(format!("nsncd-test-stop-{}", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let listener = UnixListener::bind(&path).unwrap();
+        let (stop, stop_tx) = nix::unistd::pipe().unwrap();
+        let (tx, rx) = channel::bounded(0);
+        let mut wg = WorkGroup::new();
+        spawn_acceptor(&mut wg, &log, listener, stop, tx, Duration::from_secs(1));
+
+        nix::unistd::write(&stop_tx, &[0]).unwrap();
+        let (result, _) = wg.run();
+        assert!(result.is_ok());
+        assert!(rx.recv().is_err());
         std::fs::remove_file(&path).unwrap();
     }
 
