@@ -32,3 +32,16 @@ else
 fi
 getent passwd whatami | grep nsncd
 getent initgroups am_i_nsncd | grep '100001.*100020'
+
+if [ "${HAVE_SYSTEMD}" = "1" ]; then
+    printf '[Socket]\nListenStream=/var/run/nscd/socket\nSocketMode=0666\n' | sudo tee /etc/systemd/system/nsncd.socket
+    sudo mkdir -p /etc/systemd/system/nsncd.service.d
+    printf '[Service]\nUser=root\nGroup=root\nEnvironment=NSNCD_USER=_nsncd\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID\nAmbientCapabilities=CAP_SETUID CAP_SETGID\nRuntimeDirectoryPreserve=yes\n' | sudo tee /etc/systemd/system/nsncd.service.d/socket.conf
+    sudo systemctl daemon-reload
+    sudo systemctl stop nsncd.service
+    sudo systemctl start nsncd.socket
+    getent passwd whatami | grep nsncd
+    systemctl is-active nsncd.service
+    ps -o user= -C nsncd | grep _nsncd
+    sudo journalctl -u nsncd.service | grep 'using socket passed by systemd'
+fi
