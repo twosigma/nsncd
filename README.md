@@ -56,6 +56,9 @@ request a file descriptor pointing into internal cache structures).
 
 `NSNCD_SOCKET_PATH` may be set to override the default location of the socket.
 
+If `NSNCD_USER` is set and `nsncd` is started as root, it switches to that user
+after opening its socket.
+
 ## Socket activation
 
 `nsncd` uses a socket passed by systemd if there is one, e.g. from this
@@ -67,13 +70,18 @@ ListenStream=/var/run/nscd/socket
 SocketMode=0666
 ```
 
-The service then has to run as root, since systemd looks up `User=` through
-the socket it is holding, and keep its runtime directory:
+The service then has to start as root, since systemd looks up `User=` through
+the socket it is holding, and switch user with `NSNCD_USER` instead. With
+`NoNewPrivileges=` and `RestrictSUIDSGID=`, systemd only keeps the capabilities
+for that if they are ambient:
 
 ```
 [Service]
 User=root
 Group=root
+Environment=NSNCD_USER=_nsncd
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+AmbientCapabilities=CAP_SETUID CAP_SETGID
 RuntimeDirectoryPreserve=yes
 ```
 

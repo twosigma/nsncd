@@ -44,6 +44,7 @@
 // - test errors in underlying calls
 // - daemon/pidfile stuff
 
+use std::ffi::CString;
 use std::io::prelude::*;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -54,6 +55,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use crossbeam_channel as channel;
+use nix::unistd::{initgroups, setgid, setuid, Uid, User};
 use sd_notify::NotifyState;
 #[allow(unused_imports)]
 use slog::{debug, error, o, Drain};
@@ -96,11 +98,15 @@ fn main() -> Result<()> {
         0 => None,
         1 => {
             slog::info!(logger, "using socket passed by systemd");
+            if !Uid::effective().is_root() {
+                slog::warn!(logger, "not running as root; socket-activated starts will be slow if the service sets User=");
+            }
             fds.next().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
         }
         n => bail!("expected one socket from systemd, got {}", n),
     };
     let listener = listener(fd, path)?;
+    drop_privileges(&logger, env::var("NSNCD_USER").ok().as_deref())?;
     spawn_acceptor(&mut wg, &logger, listener, tx, config.handoff_timeout);
 
     let _ = sd_notify::notify(&[NotifyState::Ready]);
@@ -131,6 +137,24 @@ fn listener(fd: Option<OwnedFd>, path: &Path) -> Result<UnixListener> {
     let listener = UnixListener::bind(path).context("could not bind to socket")?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
     Ok(listener)
+}
+
+fn drop_privileges(log: &slog::Logger, name: Option<&str>) -> Result<()> {
+    let name = match name {
+        Some(name) => name,
+        None => return Ok(()),
+    };
+    let uid = Uid::effective();
+    if !uid.is_root() {
+        slog::info!(log, "not running as root, not changing user"; "user" => name, "uid" => %uid);
+        return Ok(());
+    }
+    let user = User::from_name(name)?.with_context(|| format!("user {} not found", name))?;
+    initgroups(&CString::new(name)?, user.gid).context("could not set groups")?;
+    setgid(user.gid).context("could not set group")?;
+    setuid(user.uid).context("could not set user")?;
+    slog::info!(log, "changed user"; "user" => name, "uid" => %user.uid, "gid" => %user.gid);
+    Ok(())
 }
 
 fn spawn_acceptor(
@@ -261,5 +285,17 @@ mod test {
         UnixStream::connect(&path).unwrap();
         listener.accept().unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_drop_privileges_skipped_when_not_root() {
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        let uid = Uid::effective();
+        if uid.is_root() {
+            return;
+        }
+
+        drop_privileges(&log, Some("nobody")).unwrap();
+        assert_eq!(Uid::effective(), uid);
     }
 }
