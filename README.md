@@ -56,6 +56,27 @@ request a file descriptor pointing into internal cache structures).
 
 `NSNCD_SOCKET_PATH` may be set to override the default location of the socket.
 
+## Socket activation
+
+`nsncd` uses a socket passed by systemd if there is one, e.g. from this
+`nsncd.socket`:
+
+```
+[Socket]
+ListenStream=/var/run/nscd/socket
+SocketMode=0666
+```
+
+The service then has to run as root, since systemd looks up `User=` through
+the socket it is holding, and keep its runtime directory:
+
+```
+[Service]
+User=root
+Group=root
+RuntimeDirectoryPreserve=yes
+```
+
 ## Reverting unprivileged defaults
 
 1.6.0 modified the service to run as the unprivileged `_nsncd` user by default.

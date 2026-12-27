@@ -47,11 +47,12 @@
 use std::io::prelude::*;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use crossbeam_channel as channel;
 use sd_notify::NotifyState;
 #[allow(unused_imports)]
@@ -90,10 +91,16 @@ fn main() -> Result<()> {
     let mut wg = WorkGroup::new();
     let tx = spawn_workers(&mut wg, &logger, config);
 
-    std::fs::create_dir_all(path.parent().expect("socket path has no parent"))?;
-    std::fs::remove_file(path).ok();
-    let listener = UnixListener::bind(path).context("could not bind to socket")?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
+    let mut fds = sd_notify::listen_fds().context("could not read sockets passed by systemd")?;
+    let fd = match fds.len() {
+        0 => None,
+        1 => {
+            slog::info!(logger, "using socket passed by systemd");
+            fds.next().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        n => bail!("expected one socket from systemd, got {}", n),
+    };
+    let listener = listener(fd, path)?;
     spawn_acceptor(&mut wg, &logger, listener, tx, config.handoff_timeout);
 
     let _ = sd_notify::notify(&[NotifyState::Ready]);
@@ -113,6 +120,17 @@ fn main() -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn listener(fd: Option<OwnedFd>, path: &Path) -> Result<UnixListener> {
+    if let Some(fd) = fd {
+        return Ok(UnixListener::from(fd));
+    }
+    std::fs::create_dir_all(path.parent().expect("socket path has no parent"))?;
+    std::fs::remove_file(path).ok();
+    let listener = UnixListener::bind(path).context("could not bind to socket")?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
+    Ok(listener)
 }
 
 fn spawn_acceptor(
@@ -226,5 +244,22 @@ fn handle_stream(log: &slog::Logger, config: &Config, mut stream: UnixStream) {
     }
     if let Err(e) = stream.shutdown(std::net::Shutdown::Both) {
         debug!(log, "shutting down stream"; "err" => %e);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_listener_uses_passed_socket() {
+        let path = std::env::temp_dir().join(format!("nsncd-test-{}", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let fd = OwnedFd::from(UnixListener::bind(&path).unwrap());
+
+        let listener = listener(Some(fd), Path::new("/nonexistent/socket")).unwrap();
+        UnixStream::connect(&path).unwrap();
+        listener.accept().unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 }
